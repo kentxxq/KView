@@ -66,6 +66,11 @@ export default defineConfig({
     },
   },
 
+  build: {
+    // 按 owner 决定不做代码分割，仅将 chunk 体积警告阈值调整为 5 MiB（单位：kB）
+    chunkSizeWarningLimit: 5120,
+  },
+
   test: {
     include: ["tests/**/*.test.ts"],
     environment: "node",
