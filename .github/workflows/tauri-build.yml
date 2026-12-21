@@ -53,7 +53,7 @@ jobs:
       - name: 检出代码
         uses: actions/checkout@v7
       - name: 安装 Vite+ 和 Node.js
-        uses: voidzero-dev/setup-vp@v1.22.0
+        uses: voidzero-dev/setup-vp@v1.23.1
         with:
           node-version: "24"
           cache: true
