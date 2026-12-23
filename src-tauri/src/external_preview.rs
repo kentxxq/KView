@@ -27,6 +27,7 @@ pub(crate) struct ExternalPreviewRequest {
     pub(crate) action: &'static str,
     pub(crate) path: String,
     pub(crate) window_visible: bool,
+    pub(crate) window_revealed: bool,
 }
 
 #[derive(Clone, Serialize)]
@@ -285,17 +286,41 @@ pub(crate) fn get_external_preview_status(
     Ok(snapshot(&*state)?)
 }
 
+#[cfg(target_os = "windows")]
+fn show_hwnd_without_focus(hwnd: windows_sys::Win32::Foundation::HWND) -> Result<(), String> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        SetWindowPos, ShowWindow, HWND_TOP, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER,
+        SWP_NOSIZE, SWP_SHOWWINDOW, SW_SHOWNOACTIVATE,
+    };
+
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        if SetWindowPos(
+            hwnd,
+            HWND_TOP,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW,
+        ) == 0
+        {
+            return Err(format!(
+                "无法在不抢占焦点的情况下显示预览窗口：{}",
+                std::io::Error::last_os_error()
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn show_window_without_focus(window: &tauri::WebviewWindow) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
-        use windows_sys::Win32::{
-            Foundation::HWND,
-            UI::WindowsAndMessaging::{ShowWindow, SW_SHOWNOACTIVATE},
-        };
+        use windows_sys::Win32::Foundation::HWND;
 
         let hwnd = window.hwnd().map_err(|error| error.to_string())?;
-        let _ = unsafe { ShowWindow(hwnd.0 as HWND, SW_SHOWNOACTIVATE) };
-        Ok(())
+        show_hwnd_without_focus(hwnd.0 as HWND)
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -375,6 +400,7 @@ fn parse_and_validate(source: &'static str, raw: &[u8]) -> Result<ExternalPrevie
         action,
         path,
         window_visible: false,
+        window_revealed: false,
     })
 }
 
@@ -953,6 +979,7 @@ mod windows_pipes {
             assert_eq!(request.action, "toggle");
             assert_eq!(request.path, canonical);
             assert!(!request.window_visible);
+            assert!(!request.window_revealed);
 
             let server = slot.server.take().expect("running pipe server");
             let (done_tx, done_rx) = mpsc::channel();
@@ -1076,9 +1103,12 @@ mod tests {
         assert_eq!(request.action, "toggle");
         assert_eq!(request.path, canonical);
         assert!(!request.window_visible);
+        assert!(!request.window_revealed);
         request.window_visible = true;
+        request.window_revealed = true;
         let serialized = serde_json::to_value(&request).expect("serialize request");
         assert_eq!(serialized["windowVisible"], true);
+        assert_eq!(serialized["windowRevealed"], true);
         assert_eq!(serialized["source"], "arke");
 
         let switch = parse_and_validate("arke", format!("Switch|{canonical}\r\n").as_bytes())
@@ -1145,5 +1175,178 @@ mod tests {
             format!("Toggle|{canonical}\r\n").as_bytes()
         )
         .is_err());
+    }
+}
+
+#[cfg(all(test, target_os = "windows"))]
+mod window_tests {
+    use std::sync::Mutex;
+
+    use windows_sys::Win32::{
+        Foundation::HWND,
+        UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, GetForegroundWindow, GetWindow, GetWindowLongW,
+            IsIconic, IsWindowVisible, SetWindowPos, ShowWindow, GWL_EXSTYLE, GW_HWNDPREV,
+            HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+            SWP_SHOWWINDOW, SW_HIDE, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, WS_EX_TOOLWINDOW,
+            WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+        },
+    };
+
+    use super::show_hwnd_without_focus;
+
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    struct TestWindow(HWND);
+
+    impl Drop for TestWindow {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    let _ = DestroyWindow(self.0);
+                }
+            }
+        }
+    }
+
+    fn class_name() -> Vec<u16> {
+        "STATIC\0".encode_utf16().collect()
+    }
+
+    fn title() -> Vec<u16> {
+        "KView window show test\0".encode_utf16().collect()
+    }
+
+    fn create_window(class: &[u16], title: &[u16], visible: bool) -> TestWindow {
+        let style = WS_OVERLAPPEDWINDOW | if visible { WS_VISIBLE } else { 0 };
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW,
+                class.as_ptr(),
+                title.as_ptr(),
+                style,
+                -200,
+                -200,
+                1,
+                1,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            )
+        };
+        assert!(
+            !hwnd.is_null(),
+            "create test window: {}",
+            std::io::Error::last_os_error()
+        );
+        TestWindow(hwnd)
+    }
+
+    fn above(upper: HWND, lower: HWND) -> bool {
+        let mut current = unsafe { GetWindow(lower, GW_HWNDPREV) };
+        while !current.is_null() {
+            if current == upper {
+                return true;
+            }
+            current = unsafe { GetWindow(current, GW_HWNDPREV) };
+        }
+        false
+    }
+
+    fn lock_tests() -> std::sync::MutexGuard<'static, ()> {
+        TEST_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn topmost(hwnd: HWND) -> bool {
+        let style = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } as u32;
+        style & WS_EX_TOPMOST != 0
+    }
+
+    #[test]
+    fn shows_hidden_window_above_peer_without_stealing_focus_or_topmost() {
+        let _guard = lock_tests();
+        let class = class_name();
+        let title = title();
+        let anchor = create_window(&class, &title, false);
+        let target = create_window(&class, &title, false);
+        unsafe {
+            let _ = SetWindowPos(
+                anchor.0,
+                HWND_TOP,
+                -200,
+                -200,
+                1,
+                1,
+                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+            );
+            let _ = ShowWindow(target.0, SW_HIDE);
+        }
+        assert_eq!(unsafe { IsWindowVisible(target.0) }, 0);
+        let foreground = unsafe { GetForegroundWindow() };
+        show_hwnd_without_focus(target.0).expect("show hidden window");
+        assert_eq!(unsafe { IsWindowVisible(target.0) }, 1);
+        assert!(above(target.0, anchor.0), "target must be above the anchor window");
+        assert_eq!(unsafe { GetForegroundWindow() }, foreground);
+        assert!(!topmost(target.0), "showing the window must not make it topmost");
+    }
+
+    #[test]
+    fn restores_minimized_window_without_stealing_focus_or_topmost() {
+        let _guard = lock_tests();
+        let class = class_name();
+        let title = title();
+        let target = create_window(&class, &title, false);
+        unsafe {
+            let _ = ShowWindow(target.0, SW_SHOWNOACTIVATE);
+            let _ = ShowWindow(target.0, SW_SHOWMINNOACTIVE);
+        }
+        assert_eq!(unsafe { IsIconic(target.0) }, 1);
+        let foreground = unsafe { GetForegroundWindow() };
+        show_hwnd_without_focus(target.0).expect("restore minimized window");
+        assert_eq!(unsafe { IsWindowVisible(target.0) }, 1);
+        assert_eq!(unsafe { IsIconic(target.0) }, 0);
+        assert_eq!(unsafe { GetForegroundWindow() }, foreground);
+        assert!(!topmost(target.0));
+    }
+
+    #[test]
+    fn shows_hidden_pinned_window_and_keeps_it_topmost() {
+        let _guard = lock_tests();
+        let class = class_name();
+        let title = title();
+        let target = create_window(&class, &title, true);
+        unsafe {
+            let set = SetWindowPos(
+                target.0,
+                HWND_TOPMOST,
+                -200,
+                -200,
+                1,
+                1,
+                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+            );
+            assert_ne!(set, 0, "set pinned: {}", std::io::Error::last_os_error());
+            assert!(topmost(target.0), "test window must be pinned before hiding");
+            let _ = ShowWindow(target.0, SW_HIDE);
+        }
+        assert_eq!(unsafe { IsWindowVisible(target.0) }, 0);
+        assert!(topmost(target.0), "test window must stay pinned after hiding");
+        let foreground = unsafe { GetForegroundWindow() };
+        show_hwnd_without_focus(target.0).expect("show pinned window");
+        assert_eq!(unsafe { IsWindowVisible(target.0) }, 1);
+        assert!(topmost(target.0), "showing must preserve the existing pin state");
+        assert_eq!(unsafe { GetForegroundWindow() }, foreground);
+        unsafe {
+            let _ = SetWindowPos(
+                target.0,
+                HWND_NOTOPMOST,
+                -200,
+                -200,
+                1,
+                1,
+                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+            );
+        }
     }
 }

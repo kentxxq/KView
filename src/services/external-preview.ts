@@ -21,3 +21,14 @@ export function decideExternalPreviewRequest(
   if (!request.windowVisible || !context.tabExists || !context.activeTabMatches) return "ignore";
   return "update";
 }
+
+export function shouldRevealExternalPreview(
+  request: Pick<ExternalPreviewRequest, "action" | "windowRevealed">,
+  decision: ExternalPreviewDecision,
+): boolean {
+  return (
+    request.action === "toggle" &&
+    !request.windowRevealed &&
+    (decision === "open" || decision === "restore" || decision === "update")
+  );
+}
