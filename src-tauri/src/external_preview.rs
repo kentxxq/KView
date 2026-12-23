@@ -262,7 +262,7 @@ pub(crate) fn snapshot(state: &ExternalPreviewState) -> Result<ExternalPreviewSt
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = runtime;
+        drop(runtime);
         Ok(ExternalPreviewStatus {
             arke: ExternalPipeStatus {
                 pipe_name: String::new(),
