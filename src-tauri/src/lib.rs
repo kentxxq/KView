@@ -17,6 +17,7 @@ mod app_identity;
 mod html_preview;
 #[cfg(target_os = "windows")]
 mod windows_space_open;
+mod external_preview;
 mod file_associations;
 
 use std::{
@@ -50,6 +51,7 @@ struct DesktopState {
     pending_paths: Mutex<Vec<String>>,
     pending_about: AtomicBool,
     pending_space_open: Mutex<Option<SpaceOpenRequest>>,
+    pending_external_previews: Mutex<Vec<external_preview::ExternalPreviewRequest>>,
     exiting: AtomicBool,
     large_text_sessions: Mutex<HashMap<String, Arc<LargeTextSession>>>,
     next_large_text_session_id: AtomicU64,
@@ -1614,6 +1616,18 @@ fn take_pending_space_open(state: tauri::State<'_, DesktopState>) -> CommandResu
 }
 
 #[tauri::command]
+fn take_pending_external_previews(
+    state: tauri::State<'_, DesktopState>,
+) -> CommandResult<Vec<external_preview::ExternalPreviewRequest>> {
+    Ok(std::mem::take(
+        &mut *state
+            .pending_external_previews
+            .lock()
+            .map_err(|_| "外部预览请求状态不可用")?,
+    ))
+}
+
+#[tauri::command]
 fn take_pending_about(state: tauri::State<'_, DesktopState>) -> CommandResult<bool> {
     Ok(state.pending_about.swap(false, Ordering::SeqCst))
 }
@@ -1650,6 +1664,12 @@ fn close_main_window(
     Ok(())
 }
 
+struct LaunchRequest {
+    paths: Vec<String>,
+    previews: Vec<external_preview::ExternalPreviewRequest>,
+}
+
+#[cfg(not(target_os = "windows"))]
 fn collect_paths(args: &[String], cwd: &str) -> Vec<String> {
     args.iter()
         .skip(1)
@@ -1665,6 +1685,143 @@ fn collect_paths(args: &[String], cwd: &str) -> Vec<String> {
         .filter(|path| path.is_file())
         .map(|path| path.to_string_lossy().into_owned())
         .collect()
+}
+
+fn parse_launch_request(args: &[String], cwd: &str) -> LaunchRequest {
+    #[cfg(target_os = "windows")]
+    {
+        let mut paths = Vec::new();
+        let mut previews = Vec::new();
+        let mut index = 1;
+        while index < args.len() {
+            let argument = &args[index];
+            if argument == "--preview" {
+                if let Some(value) = args.get(index + 1) {
+                    if !value.is_empty() && !value.starts_with("--") {
+                        if let Ok(path) =
+                            external_preview::canonical_preview_path(value, Some(Path::new(cwd)))
+                        {
+                            previews.push(external_preview::ExternalPreviewRequest {
+                                source: "arke",
+                                action: "toggle",
+                                path,
+                                window_visible: false,
+                            });
+                        }
+                    }
+                    index += 2;
+                    continue;
+                }
+                index += 1;
+                continue;
+            }
+            if argument.starts_with('-') {
+                index += 1;
+                continue;
+            }
+            let path = PathBuf::from(argument);
+            let path = if path.is_absolute() {
+                path
+            } else {
+                Path::new(cwd).join(path)
+            };
+            if path.is_file() {
+                paths.push(path.to_string_lossy().into_owned());
+            }
+            index += 1;
+        }
+        LaunchRequest { paths, previews }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        LaunchRequest {
+            paths: collect_paths(args, cwd),
+            previews: Vec::new(),
+        }
+    }
+}
+
+fn enqueue_external_preview(app: &AppHandle, request: external_preview::ExternalPreviewRequest) {
+    if app.state::<updates::UpdateState>().installing() {
+        return;
+    }
+    match app.state::<DesktopState>().pending_external_previews.lock() {
+        Ok(mut pending) => pending.push(request),
+        Err(_) => diagnostics::append(app, "external-preview", "queue-unavailable", None),
+    }
+}
+
+pub(crate) fn dispatch_external_preview(
+    app: &AppHandle,
+    mut request: external_preview::ExternalPreviewRequest,
+) {
+    #[cfg(target_os = "windows")]
+    {
+        let handle = app.clone();
+        if app
+            .run_on_main_thread(move || {
+                if handle.state::<updates::UpdateState>().installing() {
+                    return;
+                }
+                let is_switch = request.action == "switch";
+                let window = handle.get_webview_window("main");
+                let window_visible = match &window {
+                    Some(window) => match (window.is_visible(), window.is_minimized()) {
+                        (Ok(visible), Ok(minimized)) => visible && !minimized,
+                        _ => {
+                            diagnostics::append(&handle, "external-preview", "window-state-unavailable", None);
+                            false
+                        }
+                    },
+                    None => false,
+                };
+                if is_switch {
+                    if !window_visible {
+                        return;
+                    }
+                    request.window_visible = true;
+                    enqueue_external_preview(&handle, request);
+                    let _ = handle.emit("external-preview-requested", ());
+                    return;
+                }
+                request.window_visible = window_visible;
+                enqueue_external_preview(&handle, request);
+                let window = match ensure_main_window(&handle, false) {
+                    Ok(window) => window,
+                    Err(_) => {
+                        diagnostics::append(&handle, "external-preview", "window-unavailable", None);
+                        return;
+                    }
+                };
+                if external_preview::show_window_without_focus(&window).is_err() {
+                    diagnostics::append(&handle, "external-preview", "window-show-failed", None);
+                }
+                let _ = handle.emit("external-preview-requested", ());
+            })
+            .is_err()
+        {
+            diagnostics::append(app, "external-preview", "dispatch-failed", None);
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (app, request);
+    }
+}
+
+#[tauri::command]
+fn reveal_preview_window(app: AppHandle) -> CommandResult<()> {
+    #[cfg(target_os = "windows")]
+    {
+        let window = ensure_main_window(&app, false).map_err(|error| error.to_string())?;
+        external_preview::show_window_without_focus(&window)?;
+        Ok(())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = app;
+        Err("外部预览仅支持 Windows".into())
+    }
 }
 
 fn queue_paths(app: &AppHandle, paths: Vec<String>) {
@@ -1838,8 +1995,16 @@ pub fn run() {
     app_identity::configure(&mut context);
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, args, cwd| {
-            queue_paths(app, collect_paths(&args, &cwd));
-            schedule_main_window(app);
+            let launch = parse_launch_request(&args, &cwd);
+            let has_normal_paths = !launch.paths.is_empty();
+            let has_previews = !launch.previews.is_empty();
+            queue_paths(app, launch.paths);
+            if has_normal_paths || !has_previews {
+                schedule_main_window(app);
+            }
+            for request in launch.previews {
+                dispatch_external_preview(app, request);
+            }
         }))
         .plugin(tauri_plugin_autostart::init(
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
@@ -1848,6 +2013,7 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(DesktopState::default())
+        .manage(external_preview::ExternalPreviewState::default())
         .manage(log_reader::LogSessions::default())
         .manage(html_preview::HtmlPreviews::default())
         .register_asynchronous_uri_scheme_protocol("kview-html", |context, request, responder| {
@@ -1905,12 +2071,16 @@ pub fn run() {
             save_annotated_pdf,
             settings::get_settings,
             settings::update_settings,
+            settings::set_quicklook_compat,
+            external_preview::get_external_preview_status,
             diagnostics::record_diagnostic,
             diagnostics::open_log_directory,
             take_pending_paths,
             take_pending_space_open,
+            take_pending_external_previews,
             take_pending_about,
             cancel_space_open,
+            reveal_preview_window,
             close_main_window
         ])
         .setup(|app| {
@@ -1926,6 +2096,10 @@ pub fn run() {
             if !settings_file_exists {
                 let _ = settings::write(app.handle(), &settings);
             }
+            if let Err(error) = external_preview::initialize(app.handle(), settings.quick_look_compat) {
+                diagnostics::append(app.handle(), "external-preview", "initialize-failed", None);
+                eprintln!("外部预览命名管道初始化失败：{error}");
+            }
 
             create_tray(app)?;
             updates::start(app.handle());
@@ -1936,14 +2110,32 @@ pub fn run() {
                 .unwrap_or_default()
                 .to_string_lossy()
                 .into_owned();
-            let paths = collect_paths(&args, &cwd);
+            let launch = parse_launch_request(&args, &cwd);
             let background = args.iter().any(|argument| argument == "--background");
-            queue_paths(app.handle(), paths.clone());
+            let has_previews = !launch.previews.is_empty();
+            queue_paths(app.handle(), launch.paths.clone());
 
-            if !background || !paths.is_empty() {
-                ensure_main_window(app.handle(), true)?;
-            } else if settings.residency_mode == "fast" {
-                ensure_main_window(app.handle(), false)?;
+            if has_previews && launch.paths.is_empty() {
+                for request in launch.previews {
+                    enqueue_external_preview(app.handle(), request);
+                }
+                let window = ensure_main_window(app.handle(), false)?;
+                if external_preview::show_window_without_focus(&window).is_err() {
+                    diagnostics::append(app.handle(), "external-preview", "window-show-failed", None);
+                }
+                let _ = app.handle().emit("external-preview-requested", ());
+            } else {
+                if !background || !launch.paths.is_empty() {
+                    ensure_main_window(app.handle(), true)?;
+                } else if settings.residency_mode == "fast" {
+                    ensure_main_window(app.handle(), false)?;
+                }
+                for request in launch.previews {
+                    enqueue_external_preview(app.handle(), request);
+                }
+                if has_previews {
+                    let _ = app.handle().emit("external-preview-requested", ());
+                }
             }
 
             #[cfg(target_os = "windows")]
@@ -1962,6 +2154,7 @@ pub fn run() {
             if windows_space_open::uninstall().is_err() {
                 diagnostics::append(app, "space-open", "hook-uninstall-failed", None);
             }
+            external_preview::shutdown(app);
         }
         #[cfg(target_os = "macos")]
         if let tauri::RunEvent::Opened { urls } = &event {

@@ -1,0 +1,58 @@
+import { describe, expect, it } from "vite-plus/test";
+import { decideExternalPreviewRequest } from "../../src/services/external-preview";
+
+const context = (overrides: Partial<Parameters<typeof decideExternalPreviewRequest>[1]> = {}) => ({
+  tabExists: true,
+  activeTabMatches: true,
+  samePath: true,
+  windowVisible: true,
+  ...overrides,
+});
+
+describe("external preview request decisions", () => {
+  it("opens when the source has no preview tab", () => {
+    expect(
+      decideExternalPreviewRequest(
+        { action: "toggle", windowVisible: false },
+        context({ tabExists: false, activeTabMatches: false, samePath: false }),
+      ),
+    ).toBe("open");
+  });
+
+  it("restores instead of closing when the window was hidden or minimized", () => {
+    expect(decideExternalPreviewRequest({ action: "toggle", windowVisible: false }, context())).toBe("restore");
+  });
+
+  it("restores when the source tab is not active", () => {
+    expect(
+      decideExternalPreviewRequest({ action: "toggle", windowVisible: true }, context({ activeTabMatches: false })),
+    ).toBe("restore");
+  });
+
+  it("closes only the visible active preview with the same file", () => {
+    expect(decideExternalPreviewRequest({ action: "toggle", windowVisible: true }, context())).toBe("close");
+  });
+
+  it("updates the visible active preview when toggling another file", () => {
+    expect(decideExternalPreviewRequest({ action: "toggle", windowVisible: true }, context({ samePath: false }))).toBe(
+      "update",
+    );
+  });
+
+  it("ignores switch requests from inactive, hidden, or closed sources", () => {
+    expect(
+      decideExternalPreviewRequest({ action: "switch", windowVisible: true }, context({ activeTabMatches: false })),
+    ).toBe("ignore");
+    expect(decideExternalPreviewRequest({ action: "switch", windowVisible: false }, context())).toBe("ignore");
+    expect(
+      decideExternalPreviewRequest(
+        { action: "switch", windowVisible: true },
+        context({ tabExists: false, activeTabMatches: false }),
+      ),
+    ).toBe("ignore");
+  });
+
+  it("updates the visible active preview on switch", () => {
+    expect(decideExternalPreviewRequest({ action: "switch", windowVisible: true }, context())).toBe("update");
+  });
+});

@@ -3,10 +3,12 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { recordDiagnostic } from "./diagnostics";
+import type { ExternalPreviewRequest } from "../types/external-preview";
 
 interface DesktopLifecycleHandlers {
   onPaths: (paths: string[]) => void | Promise<void>;
   onSpaceOpenPath?: (path: string | null) => void | Promise<void>;
+  onExternalPreviews?: (requests: ExternalPreviewRequest[]) => void | Promise<void>;
   onWindowCloseRequested: () => void | Promise<void>;
   onDragStateChange: (active: boolean) => void;
   onOpenFile?: () => void | Promise<void>;
@@ -29,6 +31,18 @@ export async function initializeDesktopLifecycle(handlers: DesktopLifecycleHandl
     if (request && handlers.onSpaceOpenPath) await handlers.onSpaceOpenPath(request.path);
   };
 
+  const consumePendingExternalPreviews = async () => {
+    const requests = await invoke<ExternalPreviewRequest[]>("take_pending_external_previews");
+    if (requests.length) await handlers.onExternalPreviews?.(requests);
+  };
+  let externalPreviewQueue = Promise.resolve();
+  const consumeExternalPreviews = () => {
+    externalPreviewQueue = externalPreviewQueue.then(consumePendingExternalPreviews).catch(() => {
+      recordDiagnostic("lifecycle", "pending-request-failed");
+    });
+    return externalPreviewQueue;
+  };
+
   const consumePendingAbout = async () => {
     const requested = await invoke<boolean>("take_pending_about");
     if (requested) await handlers.onOpenAbout();
@@ -42,6 +56,7 @@ export async function initializeDesktopLifecycle(handlers: DesktopLifecycleHandl
     unlisteners.push(await listen("about-requested", consumeEvent(consumePendingAbout)));
     unlisteners.push(await listen("open-requested", consumeEvent(consumePendingPaths)));
     unlisteners.push(await listen("space-open-path-changed", consumeEvent(consumePendingSpaceOpen)));
+    unlisteners.push(await listen("external-preview-requested", () => void consumeExternalPreviews()));
     unlisteners.push(await listen("space-open-close-requested", handlers.onWindowCloseRequested));
     if (handlers.onOpenFile) unlisteners.push(await listen("menu-open-file", handlers.onOpenFile));
     if (handlers.onCloseTab) unlisteners.push(await listen("menu-close-tab", handlers.onCloseTab));
@@ -68,6 +83,7 @@ export async function initializeDesktopLifecycle(handlers: DesktopLifecycleHandl
 
     await consumePendingPaths();
     await consumePendingSpaceOpen();
+    await consumeExternalPreviews();
     await consumePendingAbout();
   } catch (cause) {
     for (const unlisten of unlisteners) unlisten();

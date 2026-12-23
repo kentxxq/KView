@@ -8,6 +8,7 @@ import appLogoUrl from "../../src-tauri/icons/icon.png";
 import { desktopInvoke as invoke } from "../services/desktop-api";
 import { useSettingsStore, type AppSettings } from "../state/settings";
 import { associationGroupsForPlatform } from "../domain/formats";
+import type { ExternalPipeStatus, ExternalPreviewStatus } from "../types/external-preview";
 import UpdatePanel from "./UpdatePanel.vue";
 import { errorMessage } from "../utils/error";
 
@@ -20,7 +21,10 @@ const openingFileAssociations = ref(false);
 const associationAction = ref<"register" | "unregister" | null>(null);
 const associationBusy = computed(() => openingFileAssociations.value || associationAction.value !== null);
 const openingLogDirectory = ref(false);
-type SettingsSection = "general" | "text" | "associations" | "diagnostics" | "about";
+const externalPreviewStatus = ref<ExternalPreviewStatus | null>(null);
+const externalPreviewStatusLoading = ref(false);
+const quickLookCompatPending = ref(false);
+type SettingsSection = "general" | "text" | "associations" | "externalPreview" | "diagnostics" | "about";
 
 const activeSection = ref<SettingsSection>("general");
 defineExpose({
@@ -41,7 +45,12 @@ const autostartAvailable = !import.meta.env.DEV;
 const settingsSections = computed(() => [
   { label: "常规", value: "general" as const, icon: "i-lucide-settings-2" },
   { label: "文本查看", value: "text" as const, icon: "i-lucide-file-text" },
-  ...(isWindows ? [{ label: "文件关联", value: "associations" as const, icon: "i-lucide-files" }] : []),
+  ...(isWindows
+    ? [
+        { label: "文件关联", value: "associations" as const, icon: "i-lucide-files" },
+        { label: "外部预览", value: "externalPreview" as const, icon: "i-lucide-plug" },
+      ]
+    : []),
   { label: "诊断", value: "diagnostics" as const, icon: "i-lucide-stethoscope" },
   { label: "关于", value: "about" as const, icon: "i-lucide-info" },
 ]);
@@ -50,6 +59,7 @@ function settingsSnapshot(settings: AppSettings): AppSettings {
     theme: settings.theme,
     residencyMode: settings.residencyMode,
     closeBehavior: settings.closeBehavior,
+    quickLookCompat: settings.quickLookCompat,
     autostart: settings.autostart,
     largeFileThresholdMb: settings.largeFileThresholdMb,
     logHighlightRules: settings.logHighlightRules.map((rule) => ({ ...rule })),
@@ -110,6 +120,7 @@ watch(
           appVersion.value = version;
         })
         .catch(() => undefined);
+      if (isWindows) void loadExternalPreviewStatus();
     }
   },
 );
@@ -203,6 +214,74 @@ async function openLogDirectory() {
     });
   } finally {
     openingLogDirectory.value = false;
+  }
+}
+
+async function loadExternalPreviewStatus() {
+  if (!isTauri() || !isWindows) return;
+  externalPreviewStatusLoading.value = true;
+  try {
+    externalPreviewStatus.value = await invoke<ExternalPreviewStatus>("get_external_preview_status");
+  } catch (error) {
+    toast.add({
+      title: "无法读取外部预览状态",
+      description: errorMessage(error),
+      color: "error",
+    });
+  } finally {
+    externalPreviewStatusLoading.value = false;
+  }
+}
+
+function pipeStateLabel(status: ExternalPipeStatus | null | undefined) {
+  switch (status?.state) {
+    case "listening":
+      return "监听中";
+    case "occupied":
+      return "已被占用";
+    case "failed":
+      return "监听失败";
+    case "disabled":
+      return "未启用";
+    default:
+      return externalPreviewStatusLoading.value ? "正在读取状态" : "未知";
+  }
+}
+
+function pipeStateClass(status: ExternalPipeStatus | null | undefined) {
+  switch (status?.state) {
+    case "listening":
+      return "bg-green-500/15 text-green-700 dark:text-green-400";
+    case "occupied":
+      return "bg-amber-500/15 text-amber-700 dark:text-amber-400";
+    case "failed":
+      return "bg-red-500/15 text-red-700 dark:text-red-400";
+    default:
+      return "bg-elevated text-muted";
+  }
+}
+
+async function setQuickLookCompat(enabled: boolean) {
+  if (!isWindows || quickLookCompatPending.value) return;
+  if (!isTauri()) {
+    toast.add({ title: "QuickLook 兼容模式仅在 Windows 桌面版中可用", color: "warning" });
+    return;
+  }
+  const previous = form.quickLookCompat;
+  form.quickLookCompat = enabled;
+  quickLookCompatPending.value = true;
+  try {
+    externalPreviewStatus.value = await invoke<ExternalPreviewStatus>("set_quicklook_compat", { enabled });
+    appSettings.quickLookCompat = enabled;
+  } catch (error) {
+    form.quickLookCompat = previous;
+    toast.add({
+      title: "无法切换 QuickLook 兼容模式",
+      description: errorMessage(error),
+      color: "error",
+    });
+  } finally {
+    quickLookCompatPending.value = false;
   }
 }
 </script>
@@ -343,6 +422,75 @@ async function openLogDirectory() {
               </div>
             </section>
 
+            <section v-else-if="activeSection === 'externalPreview'" class="space-y-6">
+              <div>
+                <h2 class="text-base font-semibold text-highlighted">外部预览</h2>
+                <p class="mt-1 text-sm text-muted">
+                  通过当前用户 SID 的本地命名管道接收外部文件管理器的预览请求，复用主窗口且不抢占焦点。
+                </p>
+              </div>
+              <div class="space-y-5 rounded-xl border border-muted p-4">
+                <div class="space-y-2">
+                  <div class="flex items-center justify-between gap-4">
+                    <h3 class="text-sm font-medium text-highlighted">Arke 命名管道</h3>
+                    <span
+                      class="shrink-0 rounded px-2 py-0.5 text-xs font-medium"
+                      :class="pipeStateClass(externalPreviewStatus?.arke)"
+                      >{{ pipeStateLabel(externalPreviewStatus?.arke) }}</span
+                    >
+                  </div>
+                  <p class="break-all font-mono text-xs text-muted">
+                    {{ externalPreviewStatus?.arke.pipeName || "—" }}
+                  </p>
+                  <p v-if="externalPreviewStatus?.arke.message" class="text-xs leading-5 text-muted">
+                    {{ externalPreviewStatus.arke.message }}
+                  </p>
+                  <p class="text-xs leading-5 text-muted">
+                    每连接读取一行 UTF-8 CRLF 消息：Toggle 未打开时打开、同文件关闭、不同文件切换；Switch
+                    仅在对应来源预览已打开时更新。
+                  </p>
+                </div>
+                <div class="space-y-3 border-t border-muted pt-5">
+                  <div class="flex items-start justify-between gap-6">
+                    <div class="min-w-0">
+                      <h3 class="text-sm font-medium text-highlighted">QuickLook 兼容模式</h3>
+                      <p class="mt-2 text-xs leading-5 text-muted">
+                        开启后额外监听 <code>\\.\pipe\QuickLook.App.Pipe.{sid}</code>，接受 RustyFiles 的
+                        <code>QuickLook.App.PipeMessages.Toggle|路径|</code> 与
+                        <code>QuickLook.App.PipeMessages.Switch|路径|</code>；关闭时立即释放对应管道。默认关闭。
+                      </p>
+                    </div>
+                    <USwitch
+                      :model-value="form.quickLookCompat"
+                      :disabled="quickLookCompatPending || !isTauri()"
+                      @update:model-value="setQuickLookCompat"
+                    />
+                  </div>
+                  <div class="flex items-center justify-between gap-4">
+                    <p class="break-all font-mono text-xs text-muted">
+                      {{ externalPreviewStatus?.quicklook.pipeName || "—" }}
+                    </p>
+                    <span
+                      class="shrink-0 rounded px-2 py-0.5 text-xs font-medium"
+                      :class="pipeStateClass(externalPreviewStatus?.quicklook)"
+                      >{{ pipeStateLabel(externalPreviewStatus?.quicklook) }}</span
+                    >
+                  </div>
+                  <p v-if="externalPreviewStatus?.quicklook.message" class="text-xs leading-5 text-muted">
+                    {{ externalPreviewStatus.quicklook.message }}
+                  </p>
+                  <p class="text-xs leading-5 text-muted">
+                    两条管道均以独占首实例方式创建。若同名管道已被其他进程占用，KView
+                    不会抢占或终止已有进程，只显示占用状态并保留偏好；重启 KView 或关闭后重新开启可再次尝试。
+                  </p>
+                  <p class="text-xs leading-5 text-muted">
+                    兼容模式不伪装为 QuickLook 可执行文件，也不修改 QuickLook 或 RustyFiles 的设置与进程；仅处理上述
+                    Toggle、Switch 消息，其他 QuickLook 消息及 RustyFiles 的额外能力不在支持范围内。
+                  </p>
+                </div>
+              </div>
+            </section>
+
             <section v-else-if="activeSection === 'diagnostics'" class="space-y-6">
               <div>
                 <h2 class="text-base font-semibold text-highlighted">诊断</h2>
@@ -379,7 +527,12 @@ async function openLogDirectory() {
             class="flex shrink-0 justify-end gap-2 border-t border-default px-6 py-3"
           >
             <UButton color="neutral" variant="ghost" label="取消" @click="emit('update:open', false)" />
-            <UButton label="保存设置" :loading="saving" :disabled="!!largeFileThresholdError" @click="submit" />
+            <UButton
+              label="保存设置"
+              :loading="saving"
+              :disabled="!!largeFileThresholdError || quickLookCompatPending"
+              @click="submit"
+            />
           </div>
         </div>
       </div>

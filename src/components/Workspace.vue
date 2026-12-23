@@ -32,11 +32,13 @@ import { createDocumentState } from "../state/document";
 import { useLibraryStore } from "../state/library";
 import { useWorkspaceStore, type WorkspaceTab } from "../state/workspace";
 import type { DocumentState, OpenedFile, RemoteDocument, SaveResult } from "../types/document";
+import type { ExternalPreviewRequest, ExternalPreviewSource } from "../types/external-preview";
 import { decodeBase64 } from "../utils/binary";
 import { errorMessage } from "../utils/error";
 import { mediaMimeType } from "../utils/media";
 import { loadLocalDocument } from "../services/document-loader";
 import { initializeDesktopLifecycle } from "../services/desktop-lifecycle";
+import { decideExternalPreviewRequest } from "../services/external-preview";
 import { recordDiagnostic } from "../services/diagnostics";
 import { useSettingsStore } from "../state/settings";
 import { useUpdatesStore } from "../state/updates";
@@ -122,6 +124,7 @@ async function requestUpdate() {
     openUrlModalOpen.value = false;
     await nextTick();
     if (!(await requestDirtyDecision([...tabs]))) return;
+    removeAllExternalPreviews();
     await cancelSpaceOpenLink();
     persistTabs();
     await invoke("install_update");
@@ -148,6 +151,18 @@ const emptyDocumentState = reactive(createDocumentState());
 const spaceOpenTabId = ref("");
 const spaceOpenPaths = ref<string[]>([]);
 const spaceOpenIndex = ref(-1);
+type ExternalPreviewSession = {
+  tabId: string;
+  open: boolean;
+  path: string;
+  previousTabId: string;
+};
+const externalPreviewSources: ExternalPreviewSource[] = ["arke", "quicklook"];
+const externalPreviewSessions = reactive<Record<ExternalPreviewSource, ExternalPreviewSession>>({
+  arke: { tabId: "", open: false, path: "", previousTabId: "" },
+  quicklook: { tabId: "", open: false, path: "", previousTabId: "" },
+});
+let externalPreviewEpoch = 0;
 const dragActive = ref(false);
 const guardOpen = ref(false);
 const guardSaving = ref(false);
@@ -263,6 +278,7 @@ function isComparisonCandidate(tab: WorkspaceTab): tab is ComparisonCandidate {
   return (
     !tab.comparison &&
     !tab.logMode &&
+    !tab.externalPreviewSource &&
     state.status === "ready" &&
     state.file?.source === "local" &&
     !state.readOnly &&
@@ -338,6 +354,7 @@ const canUseLog = computed(() => {
   return (
     !!tab &&
     !tab.comparison &&
+    !tab.externalPreviewSource &&
     tab.state.status === "ready" &&
     tab.state.file?.source === "local" &&
     (tab.logMode || tab.state.content.type === "text" || !!tab.state.largeTextSession)
@@ -395,10 +412,11 @@ const currentFavorite = computed(() => {
 });
 
 function persistTabs() {
-  const activeFile = activeTab.value?.state.file;
+  const activeFile = activeTab.value?.externalPreviewSource ? null : activeTab.value?.state.file;
   const activeLocalPath = activeFile?.source === "local" ? activeFile.path : null;
   libraryState.saveSession(
     tabs.flatMap((tab) => {
+      if (tab.externalPreviewSource) return [];
       const file = tab.state.file;
       return file?.source === "local" ? [file.path] : [];
     }),
@@ -545,31 +563,66 @@ async function openFileWith(path: string) {
   }
 }
 
-async function loadSpaceOpenPath(tab: WorkspaceTab, path: string | null) {
+interface PreviewLoadOptions {
+  sourceKey: (path: string | null) => string;
+  fallbackName: string;
+  unavailableCode: string;
+  unavailableTitle: string;
+  unavailableMessage: string;
+  failedCode: string;
+  readOnly: boolean;
+  recordRecent: boolean;
+}
+
+const spacePreviewLoadOptions: PreviewLoadOptions = {
+  sourceKey: (path) => (path ? `local:${path}` : "space-open:unavailable"),
+  fallbackName: "空格打开",
+  unavailableCode: "space-open-unavailable",
+  unavailableTitle: "当前项目无法打开",
+  unavailableMessage: "请选择一个文件，然后继续使用方向键切换打开。",
+  failedCode: "space-open-failed",
+  readOnly: false,
+  recordRecent: true,
+};
+
+function externalPreviewLoadOptions(source: ExternalPreviewSource): PreviewLoadOptions {
+  return {
+    sourceKey: () => `external-preview:${source}`,
+    fallbackName: "外部预览",
+    unavailableCode: "external-preview-unavailable",
+    unavailableTitle: "当前项目无法打开",
+    unavailableMessage: "请选择文件后重试。",
+    failedCode: "external-preview-failed",
+    readOnly: true,
+    recordRecent: false,
+  };
+}
+
+async function loadPreviewPath(tab: WorkspaceTab, path: string | null, options: PreviewLoadOptions) {
   if (updateLocked.value) return;
   workspaceOperations++;
   try {
-    await loadSpaceOpenPathImpl(tab, path);
+    await loadPreviewPathImpl(tab, path, options);
   } finally {
     workspaceOperations--;
   }
 }
 
-async function loadSpaceOpenPathImpl(tab: WorkspaceTab, path: string | null) {
+async function loadPreviewPathImpl(tab: WorkspaceTab, path: string | null, options: PreviewLoadOptions) {
   const loadToken = ++tabLoadSequence;
   tabLoadTokens.set(tab.id, loadToken);
   const isCurrentLoad = () => tabLoadTokens.get(tab.id) === loadToken;
-  tab.sourceKey = path ? `local:${path}` : "space-open:unavailable";
-  tab.fallbackName = path?.split(/[\\/]/).pop() || "空格打开";
+  tab.sourceKey = options.sourceKey(path);
+  tab.fallbackName = path?.split(/[\\/]/).pop() || options.fallbackName;
   void nextTick(scrollActiveTabIntoView);
   if (!path) {
     await closeDocumentResources(tab.state);
     if (!isCurrentLoad()) return;
     Object.assign(tab.state, createDocumentState(), { status: "error" });
     tab.state.error = {
-      code: "space-open-unavailable",
-      title: "当前项目无法打开",
-      message: "请选择一个文件，然后继续使用方向键切换打开。",
+      code: options.unavailableCode,
+      title: options.unavailableTitle,
+      message: options.unavailableMessage,
       recoverable: false,
     };
     persistTabs();
@@ -600,11 +653,15 @@ async function loadSpaceOpenPathImpl(tab: WorkspaceTab, path: string | null) {
       });
     }
 
-    await loadLocalDocument(nextState, path, { inspectedFile: file, onRecent: addRecent });
+    await loadLocalDocument(nextState, path, {
+      inspectedFile: file,
+      onRecent: options.recordRecent ? addRecent : undefined,
+    });
+    if (options.readOnly) nextState.readOnly = true;
   } catch (error) {
     nextState.status = "error";
     nextState.error = {
-      code: "space-open-failed",
+      code: options.failedCode,
       title: "无法打开文件",
       message: errorMessage(error),
       recoverable: true,
@@ -619,6 +676,10 @@ async function loadSpaceOpenPathImpl(tab: WorkspaceTab, path: string | null) {
   Object.assign(tab.state, nextState);
   tab.fallbackName = nextState.file?.name ?? tab.fallbackName;
   persistTabs();
+}
+
+async function loadSpaceOpenPath(tab: WorkspaceTab, path: string | null) {
+  await loadPreviewPath(tab, path, spacePreviewLoadOptions);
 }
 
 async function loadSpaceOpenDirectory(path: string, session: number) {
@@ -704,6 +765,178 @@ function resetSpaceOpenLink() {
 async function cancelSpaceOpenLink() {
   resetSpaceOpenLink();
   await invoke("cancel_space_open");
+}
+
+function resetExternalPreviewSession(source: ExternalPreviewSource) {
+  const session = externalPreviewSessions[source];
+  session.tabId = "";
+  session.open = false;
+  session.path = "";
+  session.previousTabId = "";
+}
+
+function hasOpenExternalPreview() {
+  return externalPreviewSources.some((source) => {
+    const session = externalPreviewSessions[source];
+    return session.open && tabs.some((tab) => tab.id === session.tabId && tab.externalPreviewSource === source);
+  });
+}
+
+function removeExternalPreviewTab(source: ExternalPreviewSource) {
+  const session = externalPreviewSessions[source];
+  const tab = tabs.find((item) => item.id === session.tabId && item.externalPreviewSource === source);
+  const wasActive = Boolean(tab && activeTabId.value === tab.id);
+  const previousTabId = session.previousTabId;
+  let removedIndex = -1;
+  if (tab) {
+    tabLoadTokens.delete(tab.id);
+    void closeDocumentResources(tab.state).catch(() => recordDiagnostic("external-preview", "cleanup-failed"));
+    removedIndex = tabs.indexOf(tab);
+    if (removedIndex >= 0) tabs.splice(removedIndex, 1);
+    viewerShells.delete(tab.id);
+  }
+  resetExternalPreviewSession(source);
+  return { wasActive, previousTabId, removedIndex };
+}
+
+function removeAllExternalPreviews() {
+  let activePreviousTabId = "";
+  let activeRemovedIndex = -1;
+  let activeRemoved = false;
+  for (const source of externalPreviewSources) {
+    const result = removeExternalPreviewTab(source);
+    if (result.wasActive) {
+      activeRemoved = true;
+      activePreviousTabId = result.previousTabId;
+      activeRemovedIndex = result.removedIndex;
+    }
+  }
+  if (activeRemoved) {
+    const previous = tabs.find((tab) => tab.id === activePreviousTabId);
+    const neighbor = tabs[Math.min(Math.max(activeRemovedIndex, 0), tabs.length - 1)];
+    activeTabId.value = previous?.id ?? neighbor?.id ?? "";
+  } else if (!tabs.some((tab) => tab.id === activeTabId.value)) {
+    activeTabId.value = tabs[tabs.length - 1]?.id ?? "";
+  }
+  persistTabs();
+}
+
+function externalPreviewFileName(path: string) {
+  return path.split(/[\\/]/).pop() || "外部预览";
+}
+
+function startExternalPreviewLoad(tab: WorkspaceTab, source: ExternalPreviewSource, path: string) {
+  void loadPreviewPath(tab, path, externalPreviewLoadOptions(source)).catch(() => {
+    recordDiagnostic("external-preview", "preview-load-failed");
+  });
+}
+
+function revealExternalPreviewWindow() {
+  if (!isTauri()) return;
+  void invoke("reveal_preview_window").catch(() => recordDiagnostic("external-preview", "window-reveal-failed"));
+}
+
+function openExternalPreview(source: ExternalPreviewSource, path: string) {
+  const session = externalPreviewSessions[source];
+  const previousTabId = session.tabId && activeTabId.value === session.tabId ? "" : activeTabId.value;
+  resetExternalPreviewSession(source);
+  const tab = reactive<WorkspaceTab>({
+    id: `external-preview-${source}-${Date.now()}-${tabSequence++}`,
+    sourceKey: `external-preview:${source}`,
+    state: createDocumentState(),
+    fallbackName: externalPreviewFileName(path),
+    externalPreviewSource: source,
+  });
+  tabs.push(tab);
+  session.tabId = tab.id;
+  session.open = true;
+  session.path = path;
+  session.previousTabId = previousTabId;
+  activateTab(tab.id);
+  startExternalPreviewLoad(tab, source, path);
+  revealExternalPreviewWindow();
+}
+
+function findOpenExternalPreviewTab(source: ExternalPreviewSource) {
+  const session = externalPreviewSessions[source];
+  if (!session.open) return undefined;
+  return tabs.find((item) => item.id === session.tabId && item.externalPreviewSource === source);
+}
+
+function updateActiveExternalPreview(source: ExternalPreviewSource, path: string) {
+  const session = externalPreviewSessions[source];
+  const tab = findOpenExternalPreviewTab(source);
+  if (!tab || activeTabId.value !== tab.id) return;
+  session.path = path;
+  startExternalPreviewLoad(tab, source, path);
+}
+
+function restoreExternalPreview(source: ExternalPreviewSource, path: string) {
+  const session = externalPreviewSessions[source];
+  const tab = findOpenExternalPreviewTab(source);
+  if (!tab) {
+    openExternalPreview(source, path);
+    return;
+  }
+  const pathChanged = session.path !== path;
+  session.path = path;
+  if (activeTabId.value !== tab.id) activateTab(tab.id);
+  if (pathChanged) startExternalPreviewLoad(tab, source, path);
+  revealExternalPreviewWindow();
+}
+
+function closeExternalPreview(source: ExternalPreviewSource, epoch: number) {
+  const result = removeExternalPreviewTab(source);
+  if (!result.wasActive) {
+    persistTabs();
+    return;
+  }
+  const otherSource = externalPreviewSources.find((item) => {
+    const other = externalPreviewSessions[item];
+    return other.open && tabs.some((tab) => tab.id === other.tabId && tab.externalPreviewSource === item);
+  });
+  if (otherSource) {
+    const otherTabId = externalPreviewSessions[otherSource].tabId;
+    if (otherTabId && otherTabId !== activeTabId.value) activateTab(otherTabId);
+    persistTabs();
+    return;
+  }
+  const previous = tabs.find((tab) => tab.id === result.previousTabId);
+  const neighbor = tabs[Math.min(Math.max(result.removedIndex, 0), tabs.length - 1)];
+  const next = previous ?? neighbor;
+  if (next) {
+    activateTab(next.id);
+  } else {
+    activeTabId.value = "";
+    persistTabs();
+  }
+  void performWindowClose(() => externalPreviewEpoch === epoch && !hasOpenExternalPreview());
+}
+
+function handleExternalPreviewRequest(request: ExternalPreviewRequest) {
+  if (updateLocked.value) return;
+  externalPreviewEpoch++;
+  const session = externalPreviewSessions[request.source];
+  const tab = findOpenExternalPreviewTab(request.source);
+  const decision = decideExternalPreviewRequest(request, {
+    tabExists: Boolean(tab),
+    activeTabMatches: Boolean(tab && activeTabId.value === tab.id),
+    samePath: Boolean(tab && session.path === request.path),
+    windowVisible: request.windowVisible,
+  });
+  if (decision === "open") {
+    openExternalPreview(request.source, request.path);
+  } else if (decision === "restore") {
+    restoreExternalPreview(request.source, request.path);
+  } else if (decision === "close") {
+    closeExternalPreview(request.source, externalPreviewEpoch);
+  } else if (decision === "update") {
+    updateActiveExternalPreview(request.source, request.path);
+  }
+}
+
+function handleExternalPreviewRequests(requests: ExternalPreviewRequest[]) {
+  for (const request of requests) handleExternalPreviewRequest(request);
 }
 
 async function openCurrentAsHex() {
@@ -1179,7 +1412,10 @@ async function closeTabsImpl(targetIds: string[]) {
 
   const firstTargetIndex = tabs.findIndex((tab) => targetIdSet.has(tab.id));
   const activeTabClosed = targetIdSet.has(activeTabId.value);
-  for (const tab of targetTabs) tabLoadTokens.delete(tab.id);
+  for (const tab of targetTabs) {
+    tabLoadTokens.delete(tab.id);
+    if (tab.externalPreviewSource) resetExternalPreviewSession(tab.externalPreviewSource);
+  }
   const cancelPreview = targetIdSet.has(spaceOpenTabId.value) ? cancelSpaceOpenLink() : undefined;
   viewerCacheExclusions.value = targetTabs.map((tab) => viewerShellName(tab.id));
   await nextTick();
@@ -1241,6 +1477,7 @@ async function clearWorkspace() {
   tabLoadTokens.clear();
   await Promise.all(tabs.map((tab) => closeDocumentResources(tab.state)));
   tabs.splice(0);
+  for (const source of externalPreviewSources) resetExternalPreviewSession(source);
   activeTabId.value = "";
   Object.assign(emptyDocumentState, createDocumentState());
   persistTabs();
@@ -1265,13 +1502,25 @@ async function returnHomeImpl() {
 
 async function closeWindow() {
   if (updateLocked.value) return;
+  removeAllExternalPreviews();
+  await performWindowClose();
+}
+
+async function performWindowClose(canHide: () => boolean = () => true) {
+  if (updateLocked.value) return;
   if (!isTauri() || windowClosePending) return;
   windowClosePending = true;
   try {
     const keepTabs = keepTabsOnWindowClose();
     if (!keepTabs && !(await requestDirtyDecision([...tabs]))) return;
+    if (!canHide()) return;
     await cancelSpaceOpenLink();
-    if (!keepTabs) await clearWorkspace();
+    if (!canHide()) return;
+    if (!keepTabs) {
+      if (!canHide()) return;
+      await clearWorkspace();
+    }
+    if (!canHide()) return;
     await invoke("close_main_window");
   } catch (error) {
     recordDiagnostic("lifecycle", "window-close-failed");
@@ -1378,6 +1627,7 @@ onMounted(async () => {
     disposeLifecycle = await initializeDesktopLifecycle({
       onPaths: openPaths,
       onSpaceOpenPath: startSpaceOpen,
+      onExternalPreviews: handleExternalPreviewRequests,
       onWindowCloseRequested: closeWindow,
       onDragStateChange: (active) => {
         dragActive.value = active;
