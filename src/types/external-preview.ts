@@ -6,6 +6,7 @@ export interface ExternalPreviewRequest {
   action: ExternalPreviewAction;
   path: string;
   windowVisible: boolean;
+  windowRevealed: boolean;
 }
 
 export type ExternalPipeState = "listening" | "occupied" | "failed" | "disabled";

@@ -1642,6 +1642,7 @@ fn cancel_space_open(_app: AppHandle) {
 fn close_main_window(
     app: AppHandle,
     settings: tauri::State<'_, settings::SettingsState>,
+    preserve_tabs: Option<bool>,
 ) -> CommandResult<()> {
     if app.state::<updates::UpdateState>().installing() {
         return Err("update-busy: 正在安装更新，请稍候".into());
@@ -1652,7 +1653,7 @@ fn close_main_window(
         .map(|settings| settings.residency_mode.clone())
         .unwrap_or_else(|_| "fast".into());
     if let Some(window) = app.get_webview_window("main") {
-        if residency_mode == "low-memory" {
+        if residency_mode == "low-memory" && !preserve_tabs.unwrap_or(false) {
             window.destroy().map_err(|error| error.to_string())?;
             log_reader::end_window(&app)?;
             diagnostics::append(&app, "residency", "window-destroyed", None);
@@ -1706,6 +1707,7 @@ fn parse_launch_request(args: &[String], cwd: &str) -> LaunchRequest {
                                 action: "toggle",
                                 path,
                                 window_visible: false,
+                                window_revealed: false,
                             });
                         }
                     }
@@ -1785,7 +1787,6 @@ pub(crate) fn dispatch_external_preview(
                     return;
                 }
                 request.window_visible = window_visible;
-                enqueue_external_preview(&handle, request);
                 let window = match ensure_main_window(&handle, false) {
                     Ok(window) => window,
                     Err(_) => {
@@ -1793,9 +1794,13 @@ pub(crate) fn dispatch_external_preview(
                         return;
                     }
                 };
-                if external_preview::show_window_without_focus(&window).is_err() {
-                    diagnostics::append(&handle, "external-preview", "window-show-failed", None);
+                if !window_visible {
+                    match external_preview::show_window_without_focus(&window) {
+                        Ok(()) => request.window_revealed = true,
+                        Err(_) => diagnostics::append(&handle, "external-preview", "window-show-failed", None),
+                    }
                 }
+                enqueue_external_preview(&handle, request);
                 let _ = handle.emit("external-preview-requested", ());
             })
             .is_err()
@@ -2116,12 +2121,17 @@ pub fn run() {
             queue_paths(app.handle(), launch.paths.clone());
 
             if has_previews && launch.paths.is_empty() {
-                for request in launch.previews {
-                    enqueue_external_preview(app.handle(), request);
-                }
                 let window = ensure_main_window(app.handle(), false)?;
-                if external_preview::show_window_without_focus(&window).is_err() {
-                    diagnostics::append(app.handle(), "external-preview", "window-show-failed", None);
+                let revealed = match external_preview::show_window_without_focus(&window) {
+                    Ok(()) => true,
+                    Err(_) => {
+                        diagnostics::append(app.handle(), "external-preview", "window-show-failed", None);
+                        false
+                    }
+                };
+                for mut request in launch.previews {
+                    request.window_revealed = revealed;
+                    enqueue_external_preview(app.handle(), request);
                 }
                 let _ = app.handle().emit("external-preview-requested", ());
             } else {

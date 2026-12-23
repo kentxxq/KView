@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vite-plus/test";
-import { decideExternalPreviewRequest } from "../../src/services/external-preview";
+import { decideExternalPreviewRequest, shouldRevealExternalPreview } from "../../src/services/external-preview";
 
 const context = (overrides: Partial<Parameters<typeof decideExternalPreviewRequest>[1]> = {}) => ({
   tabExists: true,
@@ -54,5 +54,24 @@ describe("external preview request decisions", () => {
 
   it("updates the visible active preview on switch", () => {
     expect(decideExternalPreviewRequest({ action: "switch", windowVisible: true }, context())).toBe("update");
+  });
+});
+
+describe("external preview reveal decisions", () => {
+  it("reveals each non-close Toggle once when the backend did not already reveal it", () => {
+    for (const decision of ["open", "restore", "update"] as const) {
+      expect(shouldRevealExternalPreview({ action: "toggle", windowRevealed: false }, decision)).toBe(true);
+    }
+  });
+
+  it("does not reveal when the backend already revealed the window or on close/ignore", () => {
+    expect(shouldRevealExternalPreview({ action: "toggle", windowRevealed: true }, "open")).toBe(false);
+    expect(shouldRevealExternalPreview({ action: "toggle", windowRevealed: true }, "restore")).toBe(false);
+    expect(shouldRevealExternalPreview({ action: "toggle", windowRevealed: false }, "close")).toBe(false);
+    expect(shouldRevealExternalPreview({ action: "toggle", windowRevealed: false }, "ignore")).toBe(false);
+  });
+
+  it("never reveals or re-displays a Switch", () => {
+    expect(shouldRevealExternalPreview({ action: "switch", windowRevealed: false }, "update")).toBe(false);
   });
 });

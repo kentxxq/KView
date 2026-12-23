@@ -38,7 +38,7 @@ import { errorMessage } from "../utils/error";
 import { mediaMimeType } from "../utils/media";
 import { loadLocalDocument } from "../services/document-loader";
 import { initializeDesktopLifecycle } from "../services/desktop-lifecycle";
-import { decideExternalPreviewRequest } from "../services/external-preview";
+import { decideExternalPreviewRequest, shouldRevealExternalPreview } from "../services/external-preview";
 import { recordDiagnostic } from "../services/diagnostics";
 import { useSettingsStore } from "../state/settings";
 import { useUpdatesStore } from "../state/updates";
@@ -186,7 +186,9 @@ let tabSequence = 0;
 let spaceOpenSessionSequence = 0;
 let tabLoadSequence = 0;
 const tabLoadTokens = new Map<string, number>();
+let windowCloseQueue: Promise<void> = Promise.resolve();
 let windowClosePending = false;
+let pendingWindowCloses = 0;
 let disposeLifecycle: (() => void) | undefined;
 let resolveGuard: ((result: boolean) => void) | undefined;
 let tabResizeObserver: ResizeObserver | undefined;
@@ -782,6 +784,13 @@ function hasOpenExternalPreview() {
   });
 }
 
+const activeExternalPreviewSource = computed<ExternalPreviewSource | null>(() => {
+  const tab = activeTab.value;
+  if (!tab?.externalPreviewSource) return null;
+  const session = externalPreviewSessions[tab.externalPreviewSource];
+  return session.open && session.tabId === tab.id ? tab.externalPreviewSource : null;
+});
+
 function removeExternalPreviewTab(source: ExternalPreviewSource) {
   const session = externalPreviewSessions[source];
   const tab = tabs.find((item) => item.id === session.tabId && item.externalPreviewSource === source);
@@ -854,7 +863,6 @@ function openExternalPreview(source: ExternalPreviewSource, path: string) {
   session.previousTabId = previousTabId;
   activateTab(tab.id);
   startExternalPreviewLoad(tab, source, path);
-  revealExternalPreviewWindow();
 }
 
 function findOpenExternalPreviewTab(source: ExternalPreviewSource) {
@@ -882,7 +890,43 @@ function restoreExternalPreview(source: ExternalPreviewSource, path: string) {
   session.path = path;
   if (activeTabId.value !== tab.id) activateTab(tab.id);
   if (pathChanged) startExternalPreviewLoad(tab, source, path);
-  revealExternalPreviewWindow();
+}
+
+function nextTabAfterExternalPreviewClose(result: { previousTabId: string; removedIndex: number }) {
+  const otherSource = externalPreviewSources.find((item) => {
+    const other = externalPreviewSessions[item];
+    return other.open && tabs.some((tab) => tab.id === other.tabId && tab.externalPreviewSource === item);
+  });
+  if (otherSource) {
+    const otherTab = findOpenExternalPreviewTab(otherSource);
+    if (otherTab) return otherTab;
+  }
+  const previous = tabs.find((tab) => tab.id === result.previousTabId);
+  if (previous) return previous;
+  return tabs[Math.min(Math.max(result.removedIndex, 0), tabs.length - 1)] ?? null;
+}
+
+async function closeActiveExternalPreview() {
+  if (updateLocked.value) return false;
+  const source = activeExternalPreviewSource.value;
+  if (!source) return false;
+  const epoch = ++externalPreviewEpoch;
+  const result = removeExternalPreviewTab(source);
+  if (!result.wasActive) {
+    persistTabs();
+    return true;
+  }
+  const next = nextTabAfterExternalPreviewClose(result);
+  if (next) {
+    activateTab(next.id);
+  } else {
+    activeTabId.value = "";
+    persistTabs();
+  }
+  if (!tabs.length) {
+    await performWindowClose(() => externalPreviewEpoch === epoch && !hasOpenExternalPreview());
+  }
+  return true;
 }
 
 function closeExternalPreview(source: ExternalPreviewSource, epoch: number) {
@@ -896,21 +940,21 @@ function closeExternalPreview(source: ExternalPreviewSource, epoch: number) {
     return other.open && tabs.some((tab) => tab.id === other.tabId && tab.externalPreviewSource === item);
   });
   if (otherSource) {
-    const otherTabId = externalPreviewSessions[otherSource].tabId;
-    if (otherTabId && otherTabId !== activeTabId.value) activateTab(otherTabId);
+    const otherTab = findOpenExternalPreviewTab(otherSource);
+    if (otherTab) activateTab(otherTab.id);
     persistTabs();
     return;
   }
-  const previous = tabs.find((tab) => tab.id === result.previousTabId);
-  const neighbor = tabs[Math.min(Math.max(result.removedIndex, 0), tabs.length - 1)];
-  const next = previous ?? neighbor;
+  const next = nextTabAfterExternalPreviewClose(result);
   if (next) {
     activateTab(next.id);
   } else {
     activeTabId.value = "";
     persistTabs();
   }
-  void performWindowClose(() => externalPreviewEpoch === epoch && !hasOpenExternalPreview());
+  void performWindowClose(() => externalPreviewEpoch === epoch && !hasOpenExternalPreview(), {
+    preserveTabs: tabs.length > 0,
+  });
 }
 
 function handleExternalPreviewRequest(request: ExternalPreviewRequest) {
@@ -933,6 +977,7 @@ function handleExternalPreviewRequest(request: ExternalPreviewRequest) {
   } else if (decision === "update") {
     updateActiveExternalPreview(request.source, request.path);
   }
+  if (shouldRevealExternalPreview(request, decision)) revealExternalPreviewWindow();
 }
 
 function handleExternalPreviewRequests(requests: ExternalPreviewRequest[]) {
@@ -1437,7 +1482,18 @@ async function closeTabsImpl(targetIds: string[]) {
 }
 
 async function closeTab(id = activeTabId.value) {
-  if (!tabs.some((tab) => tab.id === id)) return;
+  const target = tabs.find((tab) => tab.id === id);
+  if (!target) return;
+  if (target.externalPreviewSource) {
+    if (activeTabId.value === target.id) {
+      await closeActiveExternalPreview();
+    } else {
+      externalPreviewEpoch++;
+      removeExternalPreviewTab(target.externalPreviewSource);
+      persistTabs();
+    }
+    return;
+  }
   activateTab(id);
   await closeTabs([id]);
 }
@@ -1502,16 +1558,36 @@ async function returnHomeImpl() {
 
 async function closeWindow() {
   if (updateLocked.value) return;
+  if (activeExternalPreviewSource.value) {
+    await closeActiveExternalPreview();
+    return;
+  }
+  const epoch = ++externalPreviewEpoch;
   removeAllExternalPreviews();
-  await performWindowClose();
+  await performWindowClose(() => externalPreviewEpoch === epoch && !hasOpenExternalPreview());
 }
 
-async function performWindowClose(canHide: () => boolean = () => true) {
-  if (updateLocked.value) return;
-  if (!isTauri() || windowClosePending) return;
+function performWindowClose(
+  canHide: () => boolean = () => true,
+  options: { preserveTabs?: boolean } = {},
+): Promise<void> {
+  pendingWindowCloses++;
   windowClosePending = true;
+  const run = () => performWindowCloseOnce(canHide, options);
+  const result = windowCloseQueue.then(run, run).finally(() => {
+    pendingWindowCloses--;
+    windowClosePending = pendingWindowCloses > 0;
+  });
+  windowCloseQueue = result.catch(() => undefined);
+  return result;
+}
+
+async function performWindowCloseOnce(canHide: () => boolean, options: { preserveTabs?: boolean }) {
+  if (updateLocked.value) return;
+  if (!isTauri()) return;
   try {
-    const keepTabs = keepTabsOnWindowClose();
+    const preserveTabs = options.preserveTabs ?? false;
+    const keepTabs = preserveTabs || keepTabsOnWindowClose();
     if (!keepTabs && !(await requestDirtyDecision([...tabs]))) return;
     if (!canHide()) return;
     await cancelSpaceOpenLink();
@@ -1521,7 +1597,7 @@ async function performWindowClose(canHide: () => boolean = () => true) {
       await clearWorkspace();
     }
     if (!canHide()) return;
-    await invoke("close_main_window");
+    await invoke("close_main_window", { preserveTabs });
   } catch (error) {
     recordDiagnostic("lifecycle", "window-close-failed");
     toast.add({
@@ -1530,8 +1606,6 @@ async function performWindowClose(canHide: () => boolean = () => true) {
       color: "error",
       icon: "i-lucide-triangle-alert",
     });
-  } finally {
-    windowClosePending = false;
   }
 }
 
@@ -1549,16 +1623,20 @@ const canSwitchSpaceOpen = computed(
     !openUrlModalOpen.value,
 );
 
-const canCloseWithSpace = computed(
-  () =>
-    Boolean(spaceOpenTabId.value) &&
-    activeTabId.value === spaceOpenTabId.value &&
+const canCloseWithSpace = computed(() => {
+  const tab = activeTab.value;
+  if (!tab) return false;
+  const spacePreview = Boolean(spaceOpenTabId.value) && activeTabId.value === spaceOpenTabId.value;
+  const externalPreview = activeExternalPreviewSource.value !== null && activeTabId.value === tab.id;
+  return (
+    (spacePreview || externalPreview) &&
     !guardOpen.value &&
     !settingsOpen.value &&
     !libraryOpen.value &&
     !openUrlModalOpen.value &&
-    activeTab.value?.state.file?.kind !== "live-photo",
-);
+    tab.state.file?.kind !== "live-photo"
+  );
+});
 
 function isEditableKeyboardTarget(target: EventTarget | null): boolean {
   if (!(target instanceof Element)) return false;
