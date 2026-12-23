@@ -1,5 +1,6 @@
 import { defineStore } from "pinia";
 import type { DocumentState } from "../types/document";
+import type { ExternalPreviewSource } from "../types/external-preview";
 
 export interface WorkspaceTab {
   id: string;
@@ -9,6 +10,7 @@ export interface WorkspaceTab {
   comparison?: { leftId: string; rightId: string; focused: "left" | "right" };
   logMode?: boolean;
   htmlPreview?: boolean;
+  externalPreviewSource?: ExternalPreviewSource;
 }
 
 export const useWorkspaceStore = defineStore("workspace", {

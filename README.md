@@ -34,6 +34,37 @@ KView 主要服务于经常查看日志、配置文件和结构化数据的开�
 - 标题栏提供回到首页入口；返回前会处理所有未保存修改并关闭所有标签。
 - 无法识别的二进制文件或不支持编码的文本可切换为十六进制 Viewer。
 
+### Windows 外部预览
+
+KView 默认在当前用户的本地命名管道 `\\.\pipe\KView.{sid}` 接收外部预览请求（`{sid}` 为当前用户实际 SID，仅本地当前用户可访问）。每个连接读取一行 UTF-8 CRLF 文本：
+
+- `Toggle|{file}`：对应来源无预览时打开；当前可见且活动的对应来源预览再次 Toggle 同一文件关闭；不同文件则切换。对应来源预览在隐藏、最小化或后台非活动标签时，Toggle 会恢复并显示该预览而不是误关。
+- `Switch|{file}`：仅在对应来源预览当前可见且为活动标签时更新到新文件；切到普通文件、资源管理器空格预览、其他来源或隐藏、关闭后忽略迟到的 Switch。
+
+外部预览复用主窗口且不抢占前台焦点，不改变普通打开与资源管理器空格预览；Arke 与 QuickLook 兼容来源相互隔离，不干扰普通标签和已有文件，快速连续切换以最后一次请求为准，异步加载完成只更新对应预览而不切换活动标签或重新显示窗口。冷启动支持 `--preview {file}`，KView 已运行时由单实例转发给主进程；普通位置参数仍按原有方式打开并聚焦窗口。
+
+Arke 设置中对应两栏（`{sid}`、`{file}` 由 Arke 替换；`KView.exe` 替换为完整路径，Arke 会自动为参数加引号）：
+
+- 空格键用的预览程序：
+
+  ```text
+  pipe:\\.\pipe\KView.{sid} Toggle|{file} || "KView.exe" --preview {file}
+  ```
+
+- 选择变化时发送消息：
+
+  ```text
+  Switch|{file}
+  ```
+
+`||` 后的命令行用于管道不可用时回退到 `--preview`；未运行 KView 时会冷启动并显示该预览，已运行则转发给现有进程。
+
+Windows 设置新增“外部预览”页，展示两条管道的实际监听地址与状态，并提供持久化的“QuickLook 兼容模式”（默认关闭，切换立即生效）：
+
+- 开启后额外监听 `\\.\pipe\QuickLook.App.Pipe.{sid}`，接受 RustyFiles 的 `QuickLook.App.PipeMessages.Toggle|路径|` 与 `QuickLook.App.PipeMessages.Switch|路径|`。关闭后立即释放该管道。
+- 两条管道均以 `FILE_FLAG_FIRST_PIPE_INSTANCE` 原子独占创建并限制为当前用户访问。如果同名管道已被其他进程占用，KView 放弃对应监听，不抢占、不终止占用进程；设置中会显示实际监听、已被占用或监听失败状态，同时保留兼容偏好，重启 KView 或关闭后重新开启可再次尝试。
+- 兼容模式只实现上述 RustyFiles `Toggle`、`Switch` 消息，不伪装为 `QuickLook.exe`，也不修改 QuickLook、RustyFiles 或系统设置。其他 QuickLook 消息（例如 `Invoke`）或 RustyFiles 的额外能力不受支持；如果 QuickLook 正在运行并占用同名管道，或 RustyFiles 版本依赖真实 QuickLook 进程及其扩展协议，KView 无法替代该进程，也不会与它争用。
+
 ### Viewer 与格式
 
 所有 Viewer 均通过内部注册表按需懒加载，Monaco、PDF.js 和 Office 解析依赖不会进入空白页首屏加载链路。
@@ -136,7 +167,8 @@ Vue 前端使用 Pinia 保存标签、设置和文件库状态；文档加载器
 - **Windows 10/11 x64**：使用系统 WebView2；默认提供 NSIS 当前用户安装包，无需管理员权限。
 - **macOS 12 及以上**：使用系统 WKWebView；应用包、图标、文件关联和 LaunchAgent 开机启动已配置。
 - KView 不内置浏览器运行时，因此最终渲染和媒体解码能力会随系统 WebView 版本变化。
-- Windows 文件打开通过单实例参数转发；macOS 还会处理系统 `Opened` 文件事件。
+- Windows 文件打开通过单实例参数转发，`--preview {file}` 作为外部预览转发；macOS 还会处理系统 `Opened` 文件事件，不启用外部预览命名管道（保持原有行为）。
+- Windows 外部预览命名管道仅接受当前用户本地连接；QuickLook 兼容监听与状态说明见“Windows 外部预览”。
 - 两个平台的托盘排列和系统图标样式可能不同，但功能保持一致。
 - Windows 原有核心流程及两种驻留模式已经完成人工验收；本次手动文件关联调整仍需复验安装、覆盖升级、注册、取消注册和卸载。macOS 发布前仍需复验安装、升级、卸载和文件关联。
 - Windows 覆盖安装保留已有文件关联注册和旧版备份，只更新已有注册的程序路径；取消注册或卸载会清理 KView 文件类及备份，并在扩展名仍指向 KView 时恢复旧版备份，不影响其他应用的关联。Windows 中已选定的默认应用需要用户在系统设置中更换，取消注册不保证恢复之前的默认应用。

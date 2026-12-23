@@ -15,6 +15,7 @@ export interface AppSettings {
   theme: ThemePreference;
   residencyMode: ResidencyMode;
   closeBehavior: CloseBehavior;
+  quickLookCompat: boolean;
   autostart: boolean;
   largeFileThresholdMb: number;
   logHighlightRules: LogHighlightRule[];
@@ -24,6 +25,7 @@ const defaults = (): AppSettings => ({
   theme: "system",
   residencyMode: "fast",
   closeBehavior: "keep-tabs",
+  quickLookCompat: false,
   autostart: true,
   largeFileThresholdMb: 10,
   logHighlightRules: [],

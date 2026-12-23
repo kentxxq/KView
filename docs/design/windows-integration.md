@@ -2,7 +2,7 @@
 
 ## 目标
 
-KView 在 Windows 平台上提供类似 Mac QuickLook 的即时文件预览体验：在资源管理器或桌面上选中任意文件，轻按空格键就能秒开预览窗口；再按一次空格或按 Esc 就能立即关掉。同时支持在右键菜单中设置默认打开方式。
+KView 在 Windows 平台上提供类似 Mac QuickLook 的即时文件预览体验：在资源管理器或桌面上选中任意文件，轻按空格键就能秒开预览窗口；再按一次空格或按 Esc 就能立即关掉。同时支持在右键菜单中设置默认打开方式，并可通过本地命名管道接受 Arke 与 QuickLook 兼容来源的外部预览请求。
 
 ## 边界
 
@@ -10,11 +10,13 @@ KView 在 Windows 平台上提供类似 Mac QuickLook 的即时文件预览体�
 - **空格键与 Esc 键监听**：通过底层全局键盘钩子，准确判断当前是否在桌面或资源管理器中按下了空格。
 - **定位当前选中的文件**：遍历 Windows 资源管理器窗口，精准找出用户当前鼠标选中的是哪个文件（兼容 Win10 以及 Win11 的多标签页窗口）。
 - **快速预览窗口控制**：处理空格键呼出、置顶显示、单窗口复用以及按 Esc 快速隐藏。
+- **Windows 外部预览命名管道**：默认监听当前用户 SID 的本地管道，接受 Arke 的 Toggle/Switch 与 `--preview` 命令行入口；可选的 QuickLook 兼容模式接受 RustyFiles 的 QuickLook 命名管道消息。
 - **Windows 文件关联设置**：在当前用户注册表里添加或移除文件打开方式。
 
 ### 不负责范围
-- 不负责非 Windows 系统（如 macOS / Linux）的原生快捷键接入。
+- 不负责非 Windows 系统（如 macOS / Linux）的原生快捷键接入与外部预览命名管道。
 - 不负责文件内容的具体解码渲染（由各查看器负责）。
+- 不调用文件管理器 API，不新增键盘监听；不抢占或终止占用同名管道的其他进程，不伪装 QuickLook 可执行文件，不修改 QuickLook/RustyFiles 设置。
 
 ## 规则
 
@@ -35,6 +37,20 @@ KView 在 Windows 平台上提供类似 Mac QuickLook 的即时文件预览体�
 4. **免管理员权限安全注册文件关联**：
    - 所有文件关联只写入当前用户配置（`HKEY_CURRENT_USER`），不需要弹出 UAC 提权弹窗，普通权限就能顺利完成。
    - 注册或取消后，通知系统立即刷新图标，让资源管理器马上看到变化。
+5. **外部预览命名管道与来源隔离（仅 Windows）**：
+   - 默认监听 `\\.\pipe\KView.{sid}`，`{sid}` 为当前进程用户令牌的实际 SID；管道 DACL 仅授予该 SID，拒绝远程客户端。
+   - 每个连接读取一行 UTF-8 文本（Arke 以 CRLF 结束；无换行关闭连接时按同样一行解析），限制消息长度并校验为当前存在的本地绝对文件路径。
+   - Arke 消息为 `Toggle|{file}` 与 `Switch|{file}`；QuickLook 兼容管道接受 `QuickLook.App.PipeMessages.Toggle|路径|` 与 `QuickLook.App.PipeMessages.Switch|路径|`，忽略或拒绝其他消息。
+   - `Toggle`：对应来源无预览则打开；当前可见且活动的对应来源预览同一文件再次触发则关闭，不同文件则切换；预览标签在后台非活动、窗口隐藏或最小化时显式 `Toggle` 恢复并激活该预览，不误关。后端在显示窗口前记录原窗口可见状态并随请求传向前端，避免先显示窗口导致前端误判为已可见而关闭。
+   - `Switch`：仅当对应来源预览当前可见且为活动标签时更新到新文件；切到普通文件、资源管理器空格预览、其他来源，或窗口隐藏、关闭后，忽略迟到的 `Switch`。后端在窗口不可见或最小化时丢弃 `Switch`，前端复核来源预览处于活动标签；异步加载完成只更新该标签内容，不切换活动标签、不显示窗口。
+   - 外部预览复用主窗口且不抢占焦点（Windows 使用不激活显示）；前端为每个来源维护独立临时预览标签，不写入会话、最近打开、收藏、文本对比或日志模式；普通文件标签、资源管理器空格预览和 Arke 行为保持不变。
+   - 快速连续切换时以最后一次请求为准；旧加载结果在提交前被丢弃并释放资源。关闭某来源预览时仅移除该来源标签；若已无其他外部预览则按当前关闭窗口生命周期隐藏或销毁窗口，否则切回仍打开的其他来源预览。
+   - 支持 Windows 命令行 `--preview {file}`：作为 Arke 来源的 Toggle 请求处理，冷启动与单实例转发行为一致；普通位置参数、`--background` 与无参数再次启动保持原有行为。macOS 不解析 `--preview` 为外部预览，也不启动命名管道。
+6. **QuickLook 兼容模式与管道独占**：
+   - `quickLookCompat` 为持久化设置，默认关闭，修改后立即生效；开启时额外尝试监听 `\\.\pipe\QuickLook.App.Pipe.{sid}`，关闭时立即停止并关闭句柄释放管道。
+   - 两条管道均使用 `FILE_FLAG_FIRST_PIPE_INSTANCE` 原子独占创建。若同名管道已存在，放弃监听并标记为占用状态，不连接、不抢占、不终止其他进程。
+   - 设置页展示实际管道名与状态：监听中、已被占用、监听失败、未启用及失败/占用说明。占用或失败时保留用户偏好；重启 KView 或关闭后重新开启会再次尝试。
+   - 兼容模式仅实现 RustyFiles 的 `Toggle`、`Switch` 协议消息，不伪装 QuickLook 可执行文件，不修改第三方设置；QuickLook 或 RustyFiles 已占用管道时由用户在第三方与 KView 间取舍。
 
 ## 模块职责
 
@@ -67,6 +83,8 @@ KView 在 Windows 平台上提供类似 Mac QuickLook 的即时文件预览体�
 
 - **按键监听调度 (`windows_space_open.rs`)**：负责安装全局键盘监听，在合适的时候拦截空格和 Esc 键。
 - **选中文件查找器 (`windows_space_open.rs::selected_path`)**：深入 Windows Shell 内部，准确查出当前选中的文件路径（特别支持了 Win11 多个标签页的场景）。
+- **外部预览管道 (`external_preview.rs`)**：解析 SID 与管道 DACL，独占创建并监听 Arke / QuickLook 兼容命名管道，解析并校验消息，维护管道状态；向主线程投递外部预览请求，并在不激活窗口的情况下显示主窗口。`take_pending_external_previews` 向前端提供待处理请求。
+- **外部预览前端衔接 (`desktop-lifecycle.ts` / `Workspace.vue`)**：消费 `external-preview-requested` 与待处理请求，复用共享预览加载逻辑维护各来源独立的临时预览标签和快速切换取消。
 - **文件关联注册 (`file_associations.rs`)**：安全读写注册表，帮用户把 KView 设为默认查看器。
 - **前端事件衔接 (`desktop-lifecycle.ts`)**：作为前端的耳朵，收到后台发来的“空格预览”或“按 Esc 关闭”通知后，调用界面对应动作。
 
@@ -110,6 +128,54 @@ flowchart TD
     NotifyUI --> HideWindow[隐藏预览窗口，清空临时状态]
 ```
 
+### 3. 外部预览请求处理流程
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Source as Arke / QuickLook 兼容来源
+    participant Pipe as external_preview.rs 管道线程
+    participant Main as 主线程 / 主窗口
+    participant UI as Workspace.vue 外部预览逻辑
+
+    Source->>Pipe: 连接管道并发送一行 Toggle/Switch 消息
+    Pipe->>Pipe: 校验 UTF-8、消息格式、本地文件路径
+    alt Toggle 或冷启动 --preview
+        Pipe->>Main: 记录显示前窗口可见状态、入队请求、确保主窗口存在、不激活显示、通知前端
+    else Switch
+        Pipe->>Main: 仅主窗口可见且未最小化时入队并通知前端（不主动显示窗口）
+    end
+    Main->>UI: external-preview-requested / 挂载时消费待处理请求
+    alt Toggle
+        alt 来源无预览
+            UI->>UI: 创建该来源只读临时预览标签并加载
+        else 同文件且显示前可见、当前活动
+            UI->>UI: 移除该来源标签；无其他外部预览时关闭窗口
+        else 显示前隐藏/最小化或标签非活动
+            UI->>UI: 恢复并激活对应来源标签，必要时加载新文件，不误关
+        else 不同文件且当前活动
+            UI->>UI: 在同一来源标签加载新文件
+        end
+    else Switch
+        UI->>UI: 仅当对应来源标签当前可见且活动时更新新文件，否则忽略
+    end
+```
+
+### 4. QuickLook 兼容开关与冲突
+
+```mermaid
+flowchart TD
+    Toggle[设置页切换 QuickLook 兼容模式] --> Persist[持久化 quickLookCompat]
+    Persist --> Enabled{开启?}
+    Enabled -->|否| Release[停止监听线程并关闭句柄释放管道]
+    Enabled -->|是| Create[使用 FIRST_PIPE_INSTANCE 尝试独占创建兼容管道]
+    Create -->|成功| Listen[状态: 监听中，保留偏好 true]
+    Create -->|同名管道已存在| Occupied[放弃监听，状态: 已被占用，保留偏好 true]
+    Create -->|其他失败| Failed[状态: 监听失败，保留偏好 true]
+    Occupied --> Retry[重启 KView 或关闭后重新开启再次尝试]
+    Failed --> Retry
+```
+
 ## 关键决策
 
 1. **Win11 多标签资源管理器精准焦点匹配方案**：
@@ -121,3 +187,9 @@ flowchart TD
 3. **空格预览的空格与方向键独立前置校验，不交由通用快捷键库托管**：
    - *决策*：窗口内的空格关闭和方向键切换同目录文件由独立 `keydown` 监听在确认非可编辑上下文后才阻断默认行为，不注册到 `@nuxt/ui` 的 `defineShortcuts`。
    - *原因*：`defineShortcuts` 内置的输入态识别仅覆盖传统 `INPUT` / `TEXTAREA` / `contentEditable`，无法识别 Monaco 编辑器默认启用的原生 `EditContext` 宿主节点（及 `<select>`），且会在执行回调前无条件调用 `preventDefault()`，导致空格打开文本文件后在编辑器内无法输入空格、按方向键误切文件。
+4. **外部预览使用独立来源临时标签并复用共享加载逻辑**：
+   - *决策*：Arke 与 QuickLook 兼容来源各自维护一个只读临时预览标签，共享空格预览的加载、资源释放与加载令牌机制；外部标签不进入会话持久化、最近打开、收藏、对比或日志模式。
+   - *原因*：外部预览需要与普通标签页、资源管理器空格预览及彼此之间隔离；加载令牌保证快速连续切换最后一次生效，标签隔离避免关闭或切换外部预览影响用户正在查看的普通文件。
+5. **QuickLook 兼容模式采用独占首实例与可观察冲突状态**：
+   - *决策*：兼容管道使用 `FILE_FLAG_FIRST_PIPE_INSTANCE` 创建；管道已存在时只记录占用状态并保留设置偏好，不尝试连接、抢占或终止占用进程；关闭开关立即释放本应用创建的监听。
+   - *原因*：避免与真实 QuickLook 或 RustyFiles 争用同名管道或破坏第三方进程；偏好保留让用户在释放冲突后无需重新配置，重启或重新开启即可重试；界面展示实际状态使冲突和失败可见。

@@ -307,6 +307,7 @@ async function saveRules() {
       theme: settings.theme,
       residencyMode: settings.residencyMode,
       closeBehavior: settings.closeBehavior,
+      quickLookCompat: settings.quickLookCompat,
       autostart: settings.autostart,
       largeFileThresholdMb: settings.largeFileThresholdMb,
       logHighlightRules: rules.value,

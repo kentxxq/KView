@@ -17,6 +17,8 @@ pub(crate) struct AppSettings {
     pub(crate) residency_mode: String,
     #[serde(default = "default_close_behavior")]
     pub(crate) close_behavior: String,
+    #[serde(default)]
+    pub(crate) quick_look_compat: bool,
     pub(crate) autostart: bool,
     #[serde(default = "default_large_file_threshold_mb")]
     pub(crate) large_file_threshold_mb: u64,
@@ -42,6 +44,7 @@ impl Default for AppSettings {
             theme: "system".into(),
             residency_mode: "fast".into(),
             close_behavior: default_close_behavior(),
+            quick_look_compat: false,
             autostart: true,
             large_file_threshold_mb: default_large_file_threshold_mb(),
             log_highlight_rules: Vec::new(),
@@ -67,6 +70,7 @@ pub(crate) fn read(app: &AppHandle) -> Result<AppSettings, String> {
     let legacy_schema = value.get("schemaVersion").is_none();
     let mut needs_migration = legacy_schema
         || value.get("closeBehavior").is_none()
+        || value.get("quickLookCompat").is_none()
         || value.get("largeFileThresholdMb").is_none();
     let mut settings: AppSettings = serde_json::from_value(value)
         .map_err(|error| format!("设置文件已损坏：{error}"))?;
@@ -171,7 +175,9 @@ pub(crate) fn update_settings(
     settings: AppSettings,
 ) -> CommandResult<AppSettings> {
     validate(&settings)?;
-    let previous_mode = state.0.lock().map_err(|_| "设置状态不可用")?.residency_mode.clone();
+    let previous = state.0.lock().map_err(|_| "设置状态不可用")?.clone();
+    let previous_mode = previous.residency_mode;
+    let previous_quicklook_compat = previous.quick_look_compat;
     sync_autostart(&app, settings.autostart)?;
     write(&app, &settings)?;
     *state.0.lock().map_err(|_| "设置状态不可用")? = settings.clone();
@@ -180,5 +186,35 @@ pub(crate) fn update_settings(
         let handle = app.clone();
         let _ = app.run_on_main_thread(move || { let _ = crate::ensure_main_window(&handle, false); });
     }
+    if previous_quicklook_compat != settings.quick_look_compat {
+        crate::external_preview::configure(&app, settings.quick_look_compat)?;
+    }
     Ok(settings)
+}
+
+#[tauri::command]
+pub(crate) fn set_quicklook_compat(
+    app: AppHandle,
+    state: State<'_, SettingsState>,
+    enabled: bool,
+) -> CommandResult<crate::external_preview::ExternalPreviewStatus> {
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (app, state, enabled);
+        return Err("QuickLook 兼容模式仅支持 Windows".into());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let mut settings = state.0.lock().map_err(|_| "设置状态不可用")?.clone();
+        let previous = settings.quick_look_compat;
+        settings.quick_look_compat = enabled;
+        write(&app, &settings)?;
+        *state.0.lock().map_err(|_| "设置状态不可用")? = settings;
+        if previous != enabled {
+            crate::external_preview::configure(&app, enabled)?;
+            diagnostics::append(&app, "settings", "quicklook-compat-updated", None);
+        }
+        let preview_state = app.state::<crate::external_preview::ExternalPreviewState>();
+        Ok(crate::external_preview::snapshot(&*preview_state)?)
+    }
 }
