@@ -314,6 +314,29 @@ fn show_hwnd_without_focus(hwnd: windows_sys::Win32::Foundation::HWND) -> Result
     Ok(())
 }
 
+#[cfg(target_os = "windows")]
+fn hide_visible_hwnd(hwnd: windows_sys::Win32::Foundation::HWND) -> Result<(), String> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{IsWindowVisible, ShowWindow, SW_HIDE};
+
+    // 原生无焦点显示不会更新 Tao 的可见标志，hide() 可能跳过实际隐藏。
+    unsafe {
+        if IsWindowVisible(hwnd) != 0 {
+            ShowWindow(hwnd, SW_HIDE);
+            if IsWindowVisible(hwnd) != 0 {
+                return Err("预览窗口仍然可见".into());
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn hide_main_window(window: &tauri::WebviewWindow) -> Result<(), String> {
+    window.hide().map_err(|error| error.to_string())?;
+    #[cfg(target_os = "windows")]
+    hide_visible_hwnd(window.hwnd().map_err(|error| error.to_string())?.0)?;
+    Ok(())
+}
+
 pub(crate) fn show_window_without_focus(window: &tauri::WebviewWindow) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
@@ -1193,7 +1216,7 @@ mod window_tests {
         },
     };
 
-    use super::show_hwnd_without_focus;
+    use super::{hide_visible_hwnd, show_hwnd_without_focus};
 
     static TEST_LOCK: Mutex<()> = Mutex::new(());
 
@@ -1261,6 +1284,18 @@ mod window_tests {
     fn topmost(hwnd: HWND) -> bool {
         let style = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } as u32;
         style & WS_EX_TOPMOST != 0
+    }
+
+    #[test]
+    fn repeated_native_preview_closes_leave_window_hidden() {
+        let _guard = lock_tests();
+        let target = create_window(&class_name(), &title(), false);
+        for _ in 0..3 {
+            show_hwnd_without_focus(target.0).expect("显示预览");
+            assert_ne!(unsafe { IsWindowVisible(target.0) }, 0);
+            hide_visible_hwnd(target.0).expect("隐藏预览");
+            assert_eq!(unsafe { IsWindowVisible(target.0) }, 0);
+        }
     }
 
     #[test]

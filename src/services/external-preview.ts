@@ -10,13 +10,13 @@ export interface ExternalPreviewDecisionContext {
 }
 
 export function decideExternalPreviewRequest(
-  request: Pick<ExternalPreviewRequest, "action" | "windowVisible">,
+  request: Pick<ExternalPreviewRequest, "source" | "action" | "windowVisible">,
   context: ExternalPreviewDecisionContext,
 ): ExternalPreviewDecision {
   if (request.action === "toggle") {
     if (!context.tabExists) return "open";
     if (!request.windowVisible || !context.activeTabMatches) return "restore";
-    return context.samePath ? "close" : "update";
+    return request.source === "arke" || context.samePath ? "close" : "update";
   }
   if (!request.windowVisible || !context.tabExists || !context.activeTabMatches) return "ignore";
   return "update";

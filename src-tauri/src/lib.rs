@@ -1658,7 +1658,7 @@ fn close_main_window(
             log_reader::end_window(&app)?;
             diagnostics::append(&app, "residency", "window-destroyed", None);
         } else {
-            window.hide().map_err(|error| error.to_string())?;
+            external_preview::hide_main_window(&window)?;
             diagnostics::append(&app, "residency", "window-hidden", None);
         }
     }
